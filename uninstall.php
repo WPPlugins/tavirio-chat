@@ -8,3 +8,4 @@
 defined( 'WP_UNINSTALL_PLUGIN' ) || exit;
 
 delete_option( 'tavirio_chat_settings' );
+delete_option( 'tavirio_chat_site_check' );

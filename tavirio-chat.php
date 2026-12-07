@@ -2,7 +2,7 @@
 /**
  * Plugin Name:       Tavirio Chat
  * Description:       AI chat for your website and WooCommerce shop: answers customers' questions about products, delivery and orders right away, and hands the conversation to your team when needed.
- * Version:           2.0.1
+ * Version:           2.0.2
  * Requires at least: 6.4
  * Requires PHP:      8.1
  * Author:            Tavirio Core sp. z o.o.
@@ -16,7 +16,8 @@
 
 defined( 'ABSPATH' ) || exit;
 
-define( 'TAVIRIO_CHAT_VERSION', '2.0.1' );
+define( 'TAVIRIO_CHAT_VERSION', '2.0.2' );
+define( 'TAVIRIO_CHAT_CHECK_OPTION', 'tavirio_chat_site_check' );
 define( 'TAVIRIO_CHAT_OPTION', 'tavirio_chat_settings' );
 define( 'TAVIRIO_CHAT_SERVICE_URL', 'https://app.chat.tavirio.com' );
 
@@ -70,6 +71,9 @@ function tavirio_chat_no_optimize_attributes() {
 		'data-no-minify'   => '1',
 		'data-cfasync'     => 'false',
 		'nowprocket'       => true,
+		// Cookie banners (Cookiebot, Termly) must not hold the chat back: it sets no tracking cookies before the customer writes.
+		'data-cookieconsent' => 'ignore',
+		'data-categories'    => 'essential',
 	);
 }
 
@@ -138,7 +142,7 @@ add_filter(
 		}
 		$settings   = tavirio_chat_settings();
 		$attributes = sprintf(
-			' data-project-id="%s" data-base-url="%s" data-no-optimize="1" data-no-defer="1" data-no-minify="1" data-cfasync="false" nowprocket',
+			' data-project-id="%s" data-base-url="%s" data-no-optimize="1" data-no-defer="1" data-no-minify="1" data-cfasync="false" nowprocket data-cookieconsent="ignore" data-categories="essential"',
 			esc_attr( $settings['project_id'] ),
 			esc_url( $settings['base_url'] )
 		);
@@ -156,6 +160,13 @@ $tavirio_chat_exclude = static function ( $excludes ) {
 foreach ( array( 'litespeed_optimize_js_excludes', 'litespeed_optm_js_defer_exc', 'litespeed_optm_gm_js_exc', 'rocket_delay_js_exclusions', 'rocket_exclude_js', 'rocket_exclude_defer_js', 'sgo_js_minify_exclude', 'sgo_javascript_combine_exclude', 'sgo_js_async_exclude' ) as $tavirio_chat_filter ) {
 	add_filter( $tavirio_chat_filter, $tavirio_chat_exclude );
 }
+// Complianz: the chat script is not blocked until consent.
+add_filter(
+	'cmplz_whitelisted_script_tags',
+	static function ( $tags ) {
+		return array_merge( (array) $tags, array( 'tavirio-chat.js', 'TavirioChatConfig' ) );
+	}
+);
 add_filter(
 	'autoptimize_filter_js_exclude',
 	static function ( $excludes ) {
@@ -270,6 +281,156 @@ function tavirio_chat_identity_proof() {
 
 /*
 ------------------------------------------------------------------ *
+ * After connecting: clear the page cache and check that the chat is really on the site
+ * ------------------------------------------------------------------ */
+
+/** Clears the page cache of popular cache plugins, so visitors get pages with the chat right away. */
+function tavirio_chat_flush_caches() {
+	if ( function_exists( 'rocket_clean_domain' ) ) {
+		rocket_clean_domain();
+	}
+	if ( function_exists( 'w3tc_flush_all' ) ) {
+		w3tc_flush_all();
+	}
+	if ( function_exists( 'wp_cache_clear_cache' ) ) {
+		wp_cache_clear_cache();
+	}
+	if ( function_exists( 'wpfc_clear_all_cache' ) ) {
+		wpfc_clear_all_cache( true );
+	}
+	if ( function_exists( 'sg_cachepress_purge_cache' ) ) {
+		sg_cachepress_purge_cache();
+	}
+	if ( class_exists( 'autoptimizeCache' ) && method_exists( 'autoptimizeCache', 'clearall' ) ) {
+		autoptimizeCache::clearall();
+	}
+	// phpcs:disable WordPress.NamingConventions.PrefixAllGlobals.NonPrefixedHooknameFound -- the cache plugins' own "clear everything" actions.
+	do_action( 'litespeed_purge_all' );
+	do_action( 'breeze_clear_all_cache' );
+	do_action( 'cache_enabler_clear_complete_cache' );
+	// phpcs:enable WordPress.NamingConventions.PrefixAllGlobals.NonPrefixedHooknameFound
+}
+
+/**
+ * Directives of a Content-Security-Policy header that would block the chat (script, window, connection).
+ *
+ * @param string $policy The header value.
+ * @return string[] Missing directives, e.g. "script-src".
+ */
+function tavirio_chat_csp_blocks( $policy ) {
+	$host       = (string) wp_parse_url( tavirio_chat_service_url(), PHP_URL_HOST );
+	$directives = array();
+	foreach ( explode( ';', strtolower( (string) $policy ) ) as $part ) {
+		$words = preg_split( '/\s+/', trim( $part ) );
+		if ( is_array( $words ) && '' !== $words[0] ) {
+			$directives[ array_shift( $words ) ] = $words;
+		}
+	}
+	$missing = array();
+	foreach ( array(
+		'script-src'  => array( 'script-src', 'default-src' ),
+		'frame-src'   => array( 'frame-src', 'child-src', 'default-src' ),
+		'connect-src' => array( 'connect-src', 'default-src' ),
+	) as $name => $order ) {
+		foreach ( $order as $directive ) {
+			if ( isset( $directives[ $directive ] ) ) {
+				$sources = $directives[ $directive ];
+				$allowed = in_array( '*', $sources, true ) || in_array( 'https:', $sources, true );
+				foreach ( $sources as $source ) {
+					$allowed = $allowed || false !== strpos( $source, $host ) || ( 0 === strpos( $source, 'https://*.' ) && str_ends_with( $host, substr( $source, 9 ) ) );
+				}
+				if ( ! $allowed ) {
+					$missing[] = $name;
+				}
+				break;
+			}
+		}
+	}
+
+	return $missing;
+}
+
+/**
+ * Opens the home page as a visitor would and looks for the chat.
+ *
+ * @return array{time:int, status:string, csp:string[]} status: found | missing | unreachable
+ */
+function tavirio_chat_check_home() {
+	$response = wp_remote_get(
+		add_query_arg( 'tavirio_check', time(), home_url( '/' ) ),
+		array(
+			'timeout'     => 15,
+			'redirection' => 3,
+			'headers'     => array( 'Cache-Control' => 'no-cache' ),
+		)
+	);
+	if ( is_wp_error( $response ) || (int) wp_remote_retrieve_response_code( $response ) >= 400 ) {
+		return array(
+			'time'   => time(),
+			'status' => 'unreachable',
+			'csp'    => array(),
+		);
+	}
+	$body = (string) wp_remote_retrieve_body( $response );
+	$csp  = (string) wp_remote_retrieve_header( $response, 'content-security-policy' );
+
+	return array(
+		'time'   => time(),
+		'status' => false !== strpos( $body, '/tavirio-chat.js' ) ? 'found' : 'missing', // the settings line in the header is not enough — the chat needs the script
+		'csp'    => '' !== $csp ? tavirio_chat_csp_blocks( $csp ) : array(),
+	);
+}
+
+/**
+ * Clears the cache and checks the site; when the theme has no usual footer, switches on "Pages without a footer" by itself
+ * and checks again. The result is shown in Settings → Tavirio Chat.
+ *
+ * @return array The saved check.
+ */
+function tavirio_chat_check_site() {
+	if ( ! tavirio_chat_ready() ) {
+		delete_option( TAVIRIO_CHAT_CHECK_OPTION );
+		return array();
+	}
+	tavirio_chat_flush_caches();
+	$check         = tavirio_chat_check_home();
+	$check['auto'] = false;
+	$settings      = tavirio_chat_settings();
+	if ( 'missing' === $check['status'] && ! $settings['footer_fallback'] ) {
+		$saved                    = get_option( TAVIRIO_CHAT_OPTION, array() );
+		$saved                    = is_array( $saved ) ? $saved : array();
+		$saved['footer_fallback'] = true;
+		update_option( TAVIRIO_CHAT_OPTION, $saved, false );
+		tavirio_chat_flush_caches();
+		$second = tavirio_chat_check_home();
+		if ( 'found' === $second['status'] ) {
+			$check         = $second;
+			$check['auto'] = true;
+		} else {
+			$saved['footer_fallback'] = false;
+			update_option( TAVIRIO_CHAT_OPTION, $saved, false );
+		}
+	}
+	update_option( TAVIRIO_CHAT_CHECK_OPTION, $check, false );
+
+	return $check;
+}
+
+add_action(
+	'admin_post_tavirio_chat_check',
+	static function () {
+		if ( ! current_user_can( 'manage_options' ) ) {
+			wp_die( esc_html__( 'You are not allowed to do this.', 'tavirio-chat' ) );
+		}
+		check_admin_referer( 'tavirio_chat_check' );
+		tavirio_chat_check_site();
+		wp_safe_redirect( tavirio_chat_settings_url() );
+		exit;
+	}
+);
+
+/*
+------------------------------------------------------------------ *
  * Admin: Settings → Tavirio Chat
  * ------------------------------------------------------------------ */
 
@@ -378,6 +539,7 @@ add_action(
 			),
 			false
 		);
+		tavirio_chat_check_site();
 		wp_safe_redirect( tavirio_chat_settings_url( array( 'tavirio_result' => 'connected' ) ) );
 		exit;
 	}
@@ -391,6 +553,8 @@ add_action(
 		}
 		check_admin_referer( 'tavirio_chat_disconnect' );
 		delete_option( TAVIRIO_CHAT_OPTION );
+		delete_option( TAVIRIO_CHAT_CHECK_OPTION );
+		tavirio_chat_flush_caches();
 		wp_safe_redirect( tavirio_chat_settings_url( array( 'tavirio_result' => 'disconnected' ) ) );
 		exit;
 	}
@@ -417,10 +581,43 @@ add_action(
 			$saved['base_url']   = tavirio_chat_service_url();
 		}
 		update_option( TAVIRIO_CHAT_OPTION, $saved, false );
+		tavirio_chat_flush_caches();
+		if ( tavirio_chat_ready() ) {
+			update_option( TAVIRIO_CHAT_CHECK_OPTION, array_merge( tavirio_chat_check_home(), array( 'auto' => false ) ), false );
+		}
 		wp_safe_redirect( tavirio_chat_settings_url( array( 'tavirio_result' => 'saved' ) ) );
 		exit;
 	}
 );
+
+/** The result of the last site check, with a button to check again. */
+function tavirio_chat_render_check() {
+	$check = get_option( TAVIRIO_CHAT_CHECK_OPTION );
+	if ( is_array( $check ) && isset( $check['status'] ) ) {
+		if ( 'found' === $check['status'] ) {
+			echo '<strong style="color:#008a20">' . esc_html__( '✓ The chat is on your home page.', 'tavirio-chat' ) . '</strong>';
+			if ( ! empty( $check['auto'] ) ) {
+				echo '<br />' . esc_html__( 'Your theme has no usual footer, so “Pages without a footer” was switched on automatically.', 'tavirio-chat' );
+			}
+		} elseif ( 'missing' === $check['status'] ) {
+			echo '<strong style="color:#b32d2e">' . esc_html__( 'The chat was not found on your home page.', 'tavirio-chat' ) . '</strong><br />' . esc_html__( 'The page cache was cleared. If a cache or optimisation plugin, a page builder or a custom theme is used, clear its cache and check again. Still nothing? Write to hello@tavirio.com — we will help.', 'tavirio-chat' );
+		} else {
+			echo esc_html__( 'The site could not open its own home page to check (the server blocks it). Open the site and look for the chat window in the bottom corner.', 'tavirio-chat' );
+		}
+		if ( ! empty( $check['csp'] ) ) {
+			$host = (string) wp_parse_url( tavirio_chat_service_url(), PHP_URL_HOST );
+			echo '<p style="color:#b32d2e;margin-top:8px">' . esc_html__( 'A security setting of the site (Content-Security-Policy header) blocks the chat. Add this address to these parts of the header (in your security plugin or ask your hosting):', 'tavirio-chat' ) . '</p>';
+			echo '<code>' . esc_html( implode( ', ', (array) $check['csp'] ) ) . ': https://' . esc_html( $host ) . '</code>';
+		}
+	}
+	?>
+	<form method="post" action="<?php echo esc_url( admin_url( 'admin-post.php' ) ); ?>" style="margin-top:8px">
+		<input type="hidden" name="action" value="tavirio_chat_check" />
+		<?php wp_nonce_field( 'tavirio_chat_check' ); ?>
+		<?php submit_button( __( 'Check the site', 'tavirio-chat' ), 'secondary', 'submit', false ); ?>
+	</form>
+	<?php
+}
 
 /** Settings → Tavirio Chat. */
 function tavirio_chat_render_settings() {
@@ -460,6 +657,7 @@ function tavirio_chat_render_settings() {
 			<table class="form-table" role="presentation">
 				<tr><th scope="row"><?php esc_html_e( 'Status', 'tavirio-chat' ); ?></th><td><strong><?php esc_html_e( 'Connected', 'tavirio-chat' ); ?></strong><?php echo '' !== $settings['project_name'] ? ' — ' . esc_html( $settings['project_name'] ) : ''; ?></td></tr>
 				<tr><th scope="row"><?php esc_html_e( 'Chat ID', 'tavirio-chat' ); ?></th><td><code><?php echo esc_html( $settings['project_id'] ); ?></code></td></tr>
+				<tr><th scope="row"><?php esc_html_e( 'On the site', 'tavirio-chat' ); ?></th><td><?php tavirio_chat_render_check(); ?></td></tr>
 			</table>
 			<p>
 				<a class="button button-primary" href="<?php echo esc_url( '' !== $settings['panel_url'] ? $settings['panel_url'] : $settings['base_url'] . '/dashboard' ); ?>" target="_blank" rel="noopener"><?php esc_html_e( 'Open the Tavirio Chat panel', 'tavirio-chat' ); ?></a>
